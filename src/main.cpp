@@ -27,6 +27,9 @@
 #include "SdCardFontSystem.h"
 #include "activities/Activity.h"
 #include "activities/ActivityManager.h"
+#ifdef TERMINAL_DISPLAY_MODE
+#include "terminal/TerminalProto.h"
+#endif
 #include "activities/settings/SdFirmwareUpdateActivity.h"
 #include "components/UITheme.h"
 #include "fontIds.h"
@@ -304,6 +307,18 @@ void setupDisplayAndFonts(bool seamless = false) {
 
 void setup() {
   t1 = millis();
+
+#ifdef TERMINAL_DISPLAY_MODE
+  // Phase 0 terminal-display de-risk prototype: self-contained init, then a
+  // render + refresh loop that never returns. Fully compiled out without the flag.
+  delay(250);
+  Serial.begin(115200);
+  logSerial.setTxTimeoutMs(1);
+  HalSystem::begin();
+  gpio.begin();
+  setupDisplayAndFonts();
+  terminalProtoRun(renderer, mappedInputManager);  // never returns
+#endif
 
 #ifdef ENABLE_SERIAL_LOG
   // Earliest possible Serial setup. The 250 ms stall before begin() lets the
