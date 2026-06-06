@@ -16,8 +16,8 @@
 namespace {
 
 // Arbitrary non-zero font IDs (0 is the renderer's "not found" sentinel).
-constexpr int TERM_FONT_BIG_ID = 0x7E401001;
-constexpr int TERM_FONT_SMALL_ID = 0x7E401002;
+constexpr int TERM_FONT_BIG_ID = 0x7E401001;    // size 10 (~61x17 grid)
+constexpr int TERM_FONT_SMALL_ID = 0x7E401002;  // size 9  (~72x20 grid)
 
 // Mono fonts: one style, reused for all four family slots (regular/bold/italic/bolditalic).
 EpdFont termBigFont(&term_mono_big);
@@ -25,13 +25,10 @@ EpdFontFamily termBigFamily(&termBigFont, &termBigFont, &termBigFont, &termBigFo
 EpdFont termSmallFont(&term_mono_small);
 EpdFontFamily termSmallFamily(&termSmallFont, &termSmallFont, &termSmallFont, &termSmallFont);
 
-// Last measured refresh timings, shown on-screen so the de-risk works even if
-// USB serial is unavailable (the test device may not enumerate a CDC port).
+// Last measured refresh timings, shown on-screen so the de-risk works without USB serial.
 uint32_t lastFullMs = 0;
 uint32_t lastWinMs = 0;
 
-// A representative tmux-like screen: box-drawing borders, a status line, digits
-// and punctuation for alignment checks, and prose for legibility.
 constexpr const char* SAMPLE_ROWS[] = {
     "+----------------------------------------------------------+",
     "| crosspoint@x4:~/dev/x4-term-display   tmux  0:bash        |",
@@ -46,36 +43,48 @@ constexpr const char* SAMPLE_ROWS[] = {
     "",
 };
 constexpr int SAMPLE_ROW_COUNT = sizeof(SAMPLE_ROWS) / sizeof(SAMPLE_ROWS[0]);
+constexpr int GEOMETRY_ROW = SAMPLE_ROW_COUNT;       // font + grid dims + help
+constexpr int DASHBOARD_ROW = SAMPLE_ROW_COUNT + 1;  // windowed-refresh test line
 
-// Grid rows reserved (below the sample) for the on-screen status lines.
-constexpr int GEOMETRY_ROW = SAMPLE_ROW_COUNT + 1;   // font + grid dims + help
-constexpr int DASHBOARD_ROW = SAMPLE_ROW_COUNT + 3;  // live refresh timings
+// The dashboard text is the windowed-refresh DIAGNOSTIC: the counter advances
+// every windowed update. If it visibly increments on the panel, displayWindow
+// works; if it sticks until the next full refresh, windowed refresh does not.
+void formatDashboard(char* buf, size_t n, int tick) {
+  snprintf(buf, n, "WINDOWED test: counter=%d   (win %lu ms, full %lu ms) - should tick up ~1/s", tick,
+           (unsigned long)lastWinMs, (unsigned long)lastFullMs);
+}
 
-// Draw the full sample screen at the given font, plus an on-screen geometry line.
-void drawSampleScreen(GfxRenderer& renderer, int fontId, const char* label) {
+// Full-screen redraw at the given font, inset by the panel's viewable margins
+// (fixes left/top bezel clipping). Includes the geometry + dashboard lines so
+// they are visible after a full refresh.
+void drawFullScreen(GfxRenderer& renderer, int fontId, const char* label, int tick) {
+  int mt = 0, mr = 0, mb = 0, ml = 0;
+  renderer.getOrientedViewableTRBL(&mt, &mr, &mb, &ml);
   const int cellH = renderer.getLineHeight(fontId);
   const int ascender = renderer.getFontAscenderSize(fontId);
   const int cellW = renderer.getTextWidth(fontId, "M");
-  const int cols = cellW > 0 ? renderer.getScreenWidth() / cellW : 0;
-  const int rows = cellH > 0 ? renderer.getScreenHeight() / cellH : 0;
+  const int cols = cellW > 0 ? (renderer.getScreenWidth() - ml - mr) / cellW : 0;
+  const int rows = cellH > 0 ? (renderer.getScreenHeight() - mt - mb) / cellH : 0;
 
-  LOG_INF("TERM", "font=%s cellW=%d cellH=%d -> grid %dx%d", label, cellW, cellH, cols, rows);
+  LOG_INF("TERM", "font=%s cellW=%d cellH=%d margins(t%d r%d b%d l%d) -> grid %dx%d", label, cellW, cellH, mt, mr, mb,
+          ml, cols, rows);
 
   renderer.fillRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), false);  // white bg
   for (int r = 0; r < SAMPLE_ROW_COUNT && r < rows; r++) {
-    // y is the text baseline (matches existing drawText usage): offset by ascender.
-    renderer.drawText(fontId, 0, r * cellH + ascender, SAMPLE_ROWS[r], true);
+    renderer.drawText(fontId, ml, mt + r * cellH + ascender, SAMPLE_ROWS[r], true);
   }
-
   if (GEOMETRY_ROW < rows) {
-    char geo[80];
-    snprintf(geo, sizeof(geo), "[%s]  grid %dx%d  cell %dx%d px   Confirm=toggle size", label, cols, rows, cellW,
-             cellH);
-    renderer.drawText(fontId, 0, GEOMETRY_ROW * cellH + ascender, geo, true);
+    char geo[96];
+    snprintf(geo, sizeof(geo), "[%s] grid %dx%d cell %dx%d px   Confirm=toggle size", label, cols, rows, cellW, cellH);
+    renderer.drawText(fontId, ml, mt + GEOMETRY_ROW * cellH + ascender, geo, true);
+  }
+  if (DASHBOARD_ROW < rows) {
+    char dash[96];
+    formatDashboard(dash, sizeof(dash), tick);
+    renderer.drawText(fontId, ml, mt + DASHBOARD_ROW * cellH + ascender, dash, true);
   }
 }
 
-// Measure a full-buffer FAST refresh; record the time for the on-screen dashboard.
 void timeFullRefresh(GfxRenderer& renderer) {
   const uint32_t t0 = millis();
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
@@ -83,22 +92,21 @@ void timeFullRefresh(GfxRenderer& renderer) {
   LOG_INF("TERM", "FULL FAST_REFRESH: %lu ms", (unsigned long)lastFullMs);
 }
 
-// Repaint one full-width row band (the live dashboard line) and time the
-// windowed refresh. Band geometry is x=0, w=screenWidth (byte-aligned); native
-// orientation keeps logical == physical so the window lands where we drew. The
-// line shows the previous tick's windowed time and the last full-refresh time,
-// so timings are readable on-screen without serial.
-void timeWindowedRowBand(GfxRenderer& renderer, int fontId, int tick) {
+// Redraw ONLY the dashboard row and push it with a windowed (partial) refresh.
+// Full-width band (x=0, w=screenWidth) so x/w stay byte-aligned; native
+// orientation keeps logical == physical so the window lands where we drew.
+void updateDashboardWindowed(GfxRenderer& renderer, int fontId, int tick) {
+  int mt = 0, mr = 0, mb = 0, ml = 0;
+  renderer.getOrientedViewableTRBL(&mt, &mr, &mb, &ml);
   const int cellH = renderer.getLineHeight(fontId);
-  const int y = DASHBOARD_ROW * cellH;
+  const int y = mt + DASHBOARD_ROW * cellH;
   const int w = renderer.getScreenWidth();
-  if (y + cellH > renderer.getScreenHeight()) return;  // off-screen for this font
+  if (y + cellH > renderer.getScreenHeight()) return;
 
-  char line[96];
-  snprintf(line, sizeof(line), "tick %3d   windowed refresh: %lu ms   full refresh: %lu ms        ", tick,
-           (unsigned long)lastWinMs, (unsigned long)lastFullMs);
+  char dash[96];
+  formatDashboard(dash, sizeof(dash), tick);
   renderer.fillRect(0, y, w, cellH, false);
-  renderer.drawText(fontId, 0, y + renderer.getFontAscenderSize(fontId), line, true);
+  renderer.drawText(fontId, ml, y + renderer.getFontAscenderSize(fontId), dash, true);
 
   const uint32_t t0 = millis();
   display.displayWindow(0, (uint16_t)y, (uint16_t)w, (uint16_t)cellH);
@@ -111,50 +119,48 @@ void timeWindowedRowBand(GfxRenderer& renderer, int fontId, int tick) {
 void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
   renderer.insertFont(TERM_FONT_BIG_ID, termBigFamily);
   renderer.insertFont(TERM_FONT_SMALL_ID, termSmallFamily);
-  // Native panel orientation: logical (x,y) == physical, so displayWindow lines
-  // up with what the renderer draws.
   renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
 
   bool useBig = true;
   int activeFont = TERM_FONT_BIG_ID;
-  const char* label = "BIG";
+  const char* label = "10pt";
+  int tick = 0;
 
-  LOG_INF("TERM", "Phase 0 terminal prototype starting (Confirm toggles BIG/SMALL)");
-  drawSampleScreen(renderer, activeFont, label);
+  LOG_INF("TERM", "Phase 0 terminal prototype (Confirm toggles size; counter tests windowed refresh)");
+  drawFullScreen(renderer, activeFont, label, tick);
   timeFullRefresh(renderer);
 
-  int tick = 0;
   bool confirmWasDown = false;
-  uint32_t lastBand = millis();
+  uint32_t lastTick = millis();
 
   for (;;) {
     input.update();
 
-    // Confirm toggles font size (rising-edge detection).
     const bool confirmDown = input.isPressed(MappedInputManager::Button::Confirm);
     if (confirmDown && !confirmWasDown) {
       useBig = !useBig;
       activeFont = useBig ? TERM_FONT_BIG_ID : TERM_FONT_SMALL_ID;
-      label = useBig ? "BIG" : "SMALL";
+      label = useBig ? "10pt" : "9pt";
       LOG_INF("TERM", "toggle -> %s", label);
-      drawSampleScreen(renderer, activeFont, label);
+      drawFullScreen(renderer, activeFont, label, tick);
       timeFullRefresh(renderer);
     }
     confirmWasDown = confirmDown;
 
-    // Every 1.5s, exercise a windowed band refresh (simulates a changing status
-    // line) to measure partial-refresh timing and observe ghosting buildup.
-    if (millis() - lastBand > 1500) {
-      lastBand = millis();
-      timeWindowedRowBand(renderer, activeFont, ++tick);
-      // Every 30 windowed updates, full FAST refresh to clear ghosting.
-      if (tick % 30 == 0) {
-        drawSampleScreen(renderer, activeFont, label);
+    // Every ~1s: advance the counter and push it with a WINDOWED refresh.
+    if (millis() - lastTick > 1000) {
+      lastTick = millis();
+      updateDashboardWindowed(renderer, activeFont, ++tick);
+      // Every 20 windowed updates, a full refresh: proves the loop is alive and
+      // clears any ghosting. If the counter only ever jumps here (never between),
+      // windowed refresh is not painting.
+      if (tick % 20 == 0) {
+        drawFullScreen(renderer, activeFont, label, tick);
         timeFullRefresh(renderer);
       }
     }
 
-    delay(5);  // yield to keep the watchdog happy without busy-spinning
+    delay(5);
   }
 }
 
