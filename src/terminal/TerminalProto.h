@@ -3,9 +3,8 @@
 class GfxRenderer;
 class MappedInputManager;
 
-// Phase 0 hardware de-risk entry point. Renders a static terminal test grid in
-// two candidate monospace cell sizes (BIG ~80x21, SMALL ~100x30), lets the
-// Confirm button toggle between them, and measures full-buffer vs windowed
-// (displayWindow) refresh timing. NEVER RETURNS. Defined only under
+// Terminal display prototype entry point. In Phase 1 this connects to saved
+// WiFi, starts a WebSocket server, accepts HELLO/FULL_GRID binary frames, and
+// renders the received cell grid. NEVER RETURNS. Defined only under
 // -DTERMINAL_DISPLAY_MODE (the .cpp body is fully guarded).
 void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input);

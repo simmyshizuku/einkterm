@@ -3,164 +3,169 @@
 #ifdef TERMINAL_DISPLAY_MODE
 
 #include <Arduino.h>
+#include <WebSocketsServer.h>
 
 #include "EpdFont.h"
 #include "EpdFontFamily.h"
 #include "GfxRenderer.h"
 #include "HalDisplay.h"
+#include "I18n.h"
 #include "Logging.h"
 #include "MappedInputManager.h"
-#include "builtinFonts/term_mono_big.h"
+#include "TerminalGrid.h"
+#include "TerminalProtocol.h"
+#include "TerminalWifi.h"
 #include "builtinFonts/term_mono_small.h"
+#include "fontIds.h"
 
 namespace {
 
-// Arbitrary non-zero font IDs (0 is the renderer's "not found" sentinel).
-constexpr int TERM_FONT_BIG_ID = 0x7E401001;    // size 8 @ 180dpi (+20%, ~66x17 grid)
-constexpr int TERM_FONT_SMALL_ID = 0x7E401002;  // size 8 @ 173dpi (+15%, ~72x18 grid)
+constexpr uint16_t TERM_WS_PORT = 8765;
+constexpr int TERM_FONT_ID = 0x7E401002;  // size 8 @ 173dpi (+15%, Phase 0 winner)
+constexpr uint8_t NO_WS_CLIENT = 255;
 
-// Mono fonts: one style, reused for all four family slots (regular/bold/italic/bolditalic).
-EpdFont termBigFont(&term_mono_big);
-EpdFontFamily termBigFamily(&termBigFont, &termBigFont, &termBigFont, &termBigFont);
 EpdFont termSmallFont(&term_mono_small);
 EpdFontFamily termSmallFamily(&termSmallFont, &termSmallFont, &termSmallFont, &termSmallFont);
 
-// Last measured refresh timings, shown on-screen so the de-risk works without USB serial.
-uint32_t lastFullMs = 0;
-uint32_t lastWinMs = 0;
+WebSocketsServer wsServer(TERM_WS_PORT);
+term::TerminalGrid terminalGrid;
 
-constexpr const char* SAMPLE_ROWS[] = {
-    "+----------------------------------------------------------+",
-    "| crosspoint@x4:~/dev/x4-term-display   tmux  0:bash        |",
-    "+----------------------------------------------------------+",
-    "$ git log --oneline -5",
-    "19fb70d chore: scaffold X4 terminal display project",
-    "f055fdd fix: long-press back -> start of chapter (#2243)",
-    "bb078ba fix: KOReader sync drift at chapter start (#2245)",
-    "",
-    "  0123456789  ABCDEFGHIJ  the quick brown fox jumps over",
-    "  iiiimmmmWWWW  (monospace alignment: every column lines up)",
-    "",
-};
-constexpr int SAMPLE_ROW_COUNT = sizeof(SAMPLE_ROWS) / sizeof(SAMPLE_ROWS[0]);
-constexpr int GEOMETRY_ROW = SAMPLE_ROW_COUNT;       // font + grid dims + help
-constexpr int DASHBOARD_ROW = SAMPLE_ROW_COUNT + 1;  // windowed-refresh test line
+bool pendingRender = false;
+uint8_t pendingAckClient = NO_WS_CLIENT;
+uint16_t pendingAckSeq = 0;
 
-// The dashboard text is the windowed-refresh DIAGNOSTIC: the counter advances
-// every windowed update. If it visibly increments on the panel, displayWindow
-// works; if it sticks until the next full refresh, windowed refresh does not.
-void formatDashboard(char* buf, size_t n, int tick) {
-  snprintf(buf, n, "WINDOWED test: counter=%d   (win %lu ms, full %lu ms) - should tick up ~1/s", tick,
-           (unsigned long)lastWinMs, (unsigned long)lastFullMs);
-}
+void drawStatusScreen(GfxRenderer& renderer, const char* title, const char* line1, const char* line2 = nullptr,
+                      const char* line3 = nullptr) {
+  renderer.fillRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), false);
+  const int titleH = renderer.getLineHeight(UI_12_FONT_ID);
+  const int lineH = renderer.getLineHeight(UI_10_FONT_ID);
+  const int totalH = titleH + lineH * (line2 == nullptr ? 1 : (line3 == nullptr ? 2 : 3)) + 32;
+  int y = (renderer.getScreenHeight() - totalH) / 2;
 
-// Full-screen redraw at the given font, inset by the panel's viewable margins
-// (fixes left/top bezel clipping). Includes the geometry + dashboard lines so
-// they are visible after a full refresh.
-void drawFullScreen(GfxRenderer& renderer, int fontId, const char* label, int tick) {
-  int mt = 0, mr = 0, mb = 0, ml = 0;
-  renderer.getOrientedViewableTRBL(&mt, &mr, &mb, &ml);
-  const int cellH = renderer.getLineHeight(fontId);
-  const int ascender = renderer.getFontAscenderSize(fontId);
-  const int cellW = renderer.getTextWidth(fontId, "M");
-  const int cols = cellW > 0 ? (renderer.getScreenWidth() - ml - mr) / cellW : 0;
-  const int rows = cellH > 0 ? (renderer.getScreenHeight() - mt - mb) / cellH : 0;
-
-  LOG_INF("TERM", "font=%s cellW=%d cellH=%d margins(t%d r%d b%d l%d) -> grid %dx%d", label, cellW, cellH, mt, mr, mb,
-          ml, cols, rows);
-
-  renderer.fillRect(0, 0, renderer.getScreenWidth(), renderer.getScreenHeight(), false);  // white bg
-  for (int r = 0; r < SAMPLE_ROW_COUNT && r < rows; r++) {
-    renderer.drawText(fontId, ml, mt + r * cellH + ascender, SAMPLE_ROWS[r], true);
+  renderer.drawCenteredText(UI_12_FONT_ID, y, title, true, EpdFontFamily::BOLD);
+  y += titleH + 18;
+  renderer.drawCenteredText(UI_10_FONT_ID, y, line1);
+  y += lineH + 8;
+  if (line2 != nullptr) {
+    renderer.drawCenteredText(UI_10_FONT_ID, y, line2);
+    y += lineH + 8;
   }
-  if (GEOMETRY_ROW < rows) {
-    char geo[96];
-    snprintf(geo, sizeof(geo), "[%s] grid %dx%d cell %dx%d px   Confirm=toggle size", label, cols, rows, cellW, cellH);
-    renderer.drawText(fontId, ml, mt + GEOMETRY_ROW * cellH + ascender, geo, true);
+  if (line3 != nullptr) {
+    renderer.drawCenteredText(UI_10_FONT_ID, y, line3);
   }
-  if (DASHBOARD_ROW < rows) {
-    char dash[96];
-    formatDashboard(dash, sizeof(dash), tick);
-    renderer.drawText(fontId, ml, mt + DASHBOARD_ROW * cellH + ascender, dash, true);
-  }
-}
-
-void timeFullRefresh(GfxRenderer& renderer) {
-  const uint32_t t0 = millis();
   renderer.displayBuffer(HalDisplay::FAST_REFRESH);
-  lastFullMs = millis() - t0;
-  LOG_INF("TERM", "FULL FAST_REFRESH: %lu ms", (unsigned long)lastFullMs);
 }
 
-// Redraw ONLY the dashboard row and push it with a windowed (partial) refresh.
-// Full-width band (x=0, w=screenWidth) so x/w stay byte-aligned; native
-// orientation keeps logical == physical so the window lands where we drew.
-void updateDashboardWindowed(GfxRenderer& renderer, int fontId, int tick) {
-  int mt = 0, mr = 0, mb = 0, ml = 0;
-  renderer.getOrientedViewableTRBL(&mt, &mr, &mb, &ml);
-  const int cellH = renderer.getLineHeight(fontId);
-  const int y = mt + DASHBOARD_ROW * cellH;
-  const int w = renderer.getScreenWidth();
-  if (y + cellH > renderer.getScreenHeight()) return;
+void sendAck(uint8_t client, uint16_t seq) {
+  uint8_t frame[32];
+  const size_t len = term::buildAck(frame, seq, terminalGrid.cols(), terminalGrid.rows());
+  wsServer.sendBIN(client, frame, len);
+}
 
-  char dash[96];
-  formatDashboard(dash, sizeof(dash), tick);
-  renderer.fillRect(0, y, w, cellH, false);
-  renderer.drawText(fontId, ml, y + renderer.getFontAscenderSize(fontId), dash, true);
+void sendNak(uint8_t client, uint16_t seq, term::NakReason reason) {
+  uint8_t frame[32];
+  const size_t len = term::buildNak(frame, seq, reason);
+  wsServer.sendBIN(client, frame, len);
+}
 
-  const uint32_t t0 = millis();
-  display.displayWindow(0, (uint16_t)y, (uint16_t)w, (uint16_t)cellH);
-  lastWinMs = millis() - t0;
-  LOG_INF("TERM", "WINDOW band(y=%d,h=%d): %lu ms", y, cellH, (unsigned long)lastWinMs);
+void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      LOG_INF("TERM", "WS client %u connected", num);
+      break;
+
+    case WStype_DISCONNECTED:
+      LOG_INF("TERM", "WS client %u disconnected", num);
+      if (num == pendingAckClient) {
+        pendingRender = false;
+        pendingAckClient = NO_WS_CLIENT;
+      }
+      break;
+
+    case WStype_BIN: {
+      const term::ParsedFrame frame = term::parseFrame(payload, length);
+      if (!frame.valid) {
+        sendNak(num, frame.seq, frame.error);
+        return;
+      }
+
+      switch (frame.type) {
+        case term::FrameType::HELLO:
+          if (frame.payloadLen != 3 || frame.payload[2] != term::PROTO_VERSION) {
+            sendNak(num, frame.seq, term::NakReason::GEOMETRY);
+            return;
+          }
+          sendAck(num, frame.seq);
+          break;
+
+        case term::FrameType::FULL_GRID:
+          if (!terminalGrid.applyFullGrid(frame.payload, frame.payloadLen)) {
+            sendNak(num, frame.seq, term::NakReason::GEOMETRY);
+            return;
+          }
+          pendingRender = true;
+          pendingAckClient = num;
+          pendingAckSeq = frame.seq;
+          break;
+
+        default:
+          sendNak(num, frame.seq, term::NakReason::UNKNOWN_TYPE);
+          break;
+      }
+      break;
+    }
+
+    default:
+      break;
+  }
 }
 
 }  // namespace
 
 void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
-  renderer.insertFont(TERM_FONT_BIG_ID, termBigFamily);
-  renderer.insertFont(TERM_FONT_SMALL_ID, termSmallFamily);
+  (void)input;
+
+  renderer.insertFont(TERM_FONT_ID, termSmallFamily);
   renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+  terminalGrid.begin(renderer, TERM_FONT_ID);
 
-  bool useBig = true;
-  int activeFont = TERM_FONT_BIG_ID;
-  const char* label = "+20%";
-  int tick = 0;
+  LOG_INF("TERM", "Phase 1 WiFi WebSocket terminal receiver");
+  drawStatusScreen(renderer, tr(STR_TERMINAL_DISPLAY_TITLE), tr(STR_TERMINAL_CONNECTING_WIFI));
 
-  LOG_INF("TERM", "Phase 0 terminal prototype (Confirm toggles size; counter tests windowed refresh)");
-  drawFullScreen(renderer, activeFont, label, tick);
-  timeFullRefresh(renderer);
+  IPAddress ip;
+  if (!term::connectSavedWifi(15000, ip)) {
+    drawStatusScreen(renderer, tr(STR_TERMINAL_DISPLAY_TITLE), tr(STR_TERMINAL_WIFI_FAILED_SETUP));
+    for (;;) {
+      delay(250);
+    }
+  }
 
-  bool confirmWasDown = false;
-  uint32_t lastTick = millis();
+  char url[64];
+  snprintf(url, sizeof(url), "ws://%s:%u", ip.toString().c_str(), TERM_WS_PORT);
+  char gridLine[32];
+  snprintf(gridLine, sizeof(gridLine), tr(STR_TERMINAL_GRID_FORMAT), terminalGrid.cols(), terminalGrid.rows());
+  drawStatusScreen(renderer, tr(STR_TERMINAL_DISPLAY_TITLE), url, tr(STR_TERMINAL_WAITING_CONNECTION), gridLine);
+
+  wsServer.begin();
+  wsServer.onEvent(onWebSocketEvent);
+  LOG_INF("TERM", "WebSocket server listening at %s", url);
 
   for (;;) {
-    input.update();
+    wsServer.loop();
+    if (pendingRender) {
+      const uint8_t ackClient = pendingAckClient;
+      const uint16_t ackSeq = pendingAckSeq;
+      pendingRender = false;
+      pendingAckClient = NO_WS_CLIENT;
 
-    const bool confirmDown = input.isPressed(MappedInputManager::Button::Confirm);
-    if (confirmDown && !confirmWasDown) {
-      useBig = !useBig;
-      activeFont = useBig ? TERM_FONT_BIG_ID : TERM_FONT_SMALL_ID;
-      label = useBig ? "+20%" : "+15%";
-      LOG_INF("TERM", "toggle -> %s", label);
-      drawFullScreen(renderer, activeFont, label, tick);
-      timeFullRefresh(renderer);
-    }
-    confirmWasDown = confirmDown;
-
-    // Every ~1s: advance the counter and push it with a WINDOWED refresh.
-    if (millis() - lastTick > 1000) {
-      lastTick = millis();
-      updateDashboardWindowed(renderer, activeFont, ++tick);
-      // Every 20 windowed updates, a full refresh: proves the loop is alive and
-      // clears any ghosting. If the counter only ever jumps here (never between),
-      // windowed refresh is not painting.
-      if (tick % 20 == 0) {
-        drawFullScreen(renderer, activeFont, label, tick);
-        timeFullRefresh(renderer);
+      const uint32_t t0 = millis();
+      terminalGrid.renderAll(renderer);
+      LOG_INF("TERM", "FULL_GRID rendered in %lu ms", (unsigned long)(millis() - t0));
+      if (ackClient != NO_WS_CLIENT) {
+        sendAck(ackClient, ackSeq);
       }
     }
-
-    delay(5);
+    delay(2);
   }
 }
 
