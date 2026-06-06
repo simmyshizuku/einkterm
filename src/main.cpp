@@ -308,18 +308,6 @@ void setupDisplayAndFonts(bool seamless = false) {
 void setup() {
   t1 = millis();
 
-#ifdef TERMINAL_DISPLAY_MODE
-  // Phase 0 terminal-display de-risk prototype: self-contained init, then a
-  // render + refresh loop that never returns. Fully compiled out without the flag.
-  delay(250);
-  Serial.begin(115200);
-  logSerial.setTxTimeoutMs(1);
-  HalSystem::begin();
-  gpio.begin();
-  setupDisplayAndFonts();
-  terminalProtoRun(renderer, mappedInputManager);  // never returns
-#endif
-
 #ifdef ENABLE_SERIAL_LOG
   // Earliest possible Serial setup. The 250 ms stall before begin() lets the
   // USB Serial/JTAG peripheral finish power-on and lets the host complete USB
@@ -418,6 +406,17 @@ void setup() {
                                                         : BootResume::Splash;
 
   setupDisplayAndFonts(resume != BootResume::Splash);
+
+#ifdef TERMINAL_DISPLAY_MODE
+  // Phase 0 terminal de-risk: opt-in per boot. Enter terminal mode only when the
+  // DOWN side button is held at boot and we are NOT in recovery mode. A normal
+  // boot falls through to full CrossPoint, so a USB-locked device stays
+  // re-flashable (UP+POWER recovery, resolved above, always wins). Never returns.
+  if (!recoveryFirmwareMode && gpio.isPressed(HalGPIO::BTN_DOWN)) {
+    LOG_INF("MAIN", "Entering terminal display mode (DOWN held at boot)");
+    terminalProtoRun(renderer, mappedInputManager);  // never returns
+  }
+#endif
 
   switch (resume) {
     case BootResume::Silent:
