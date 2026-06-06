@@ -16,8 +16,8 @@
 namespace {
 
 // Arbitrary non-zero font IDs (0 is the renderer's "not found" sentinel).
-constexpr int TERM_FONT_BIG_ID = 0x7E401001;    // size 10 (~61x17 grid)
-constexpr int TERM_FONT_SMALL_ID = 0x7E401002;  // size 9  (~72x20 grid)
+constexpr int TERM_FONT_BIG_ID = 0x7E401001;    // size 8 @ 180dpi (+20%, ~66x17 grid)
+constexpr int TERM_FONT_SMALL_ID = 0x7E401002;  // size 8 @ 173dpi (+15%, ~72x18 grid)
 
 // Mono fonts: one style, reused for all four family slots (regular/bold/italic/bolditalic).
 EpdFont termBigFont(&term_mono_big);
@@ -123,7 +123,7 @@ void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
 
   bool useBig = true;
   int activeFont = TERM_FONT_BIG_ID;
-  const char* label = "10pt";
+  const char* label = "+20%";
   int tick = 0;
 
   LOG_INF("TERM", "Phase 0 terminal prototype (Confirm toggles size; counter tests windowed refresh)");
@@ -140,7 +140,7 @@ void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
     if (confirmDown && !confirmWasDown) {
       useBig = !useBig;
       activeFont = useBig ? TERM_FONT_BIG_ID : TERM_FONT_SMALL_ID;
-      label = useBig ? "10pt" : "9pt";
+      label = useBig ? "+20%" : "+15%";
       LOG_INF("TERM", "toggle -> %s", label);
       drawFullScreen(renderer, activeFont, label, tick);
       timeFullRefresh(renderer);
