@@ -33,6 +33,8 @@ term::TerminalGrid terminalGrid;
 bool pendingRender = false;
 uint8_t pendingAckClient = NO_WS_CLIENT;
 uint16_t pendingAckSeq = 0;
+bool hasRenderedGrid = false;
+uint8_t updatesSinceFullRefresh = 0;
 
 void drawStatusScreen(GfxRenderer& renderer, const char* title, const char* line1, const char* line2 = nullptr,
                       const char* line3 = nullptr) {
@@ -159,8 +161,21 @@ void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
       pendingAckClient = NO_WS_CLIENT;
 
       const uint32_t t0 = millis();
+      // The windowed (displayWindow) FAST partial-refresh path alternates between
+      // the new and previous frame on consecutive same-region updates: the
+      // EXPERIMENTAL SSD1677 windowed differential does not reliably chain its
+      // previous-frame (RED RAM) sync. Until that is root-caused on hardware,
+      // render EVERY update with the reliable full-screen FAST refresh.
+      // Tradeoff: a full-screen refresh per update (flashier, a few hundred ms)
+      // instead of a snappy per-row partial refresh; the host coalesces to <=2 fps.
+      // renderDirtyRows()/dirtyRowCount() are kept for when the windowed path is
+      // fixed and partial refresh can be re-enabled.
+      const uint8_t dirtyRows = terminalGrid.dirtyRowCount();
       terminalGrid.renderAll(renderer);
-      LOG_INF("TERM", "FULL_GRID rendered in %lu ms", (unsigned long)(millis() - t0));
+      hasRenderedGrid = true;
+      updatesSinceFullRefresh = 0;
+      LOG_INF("TERM", "rendered FULL (dirty=%u/%u) in %lu ms", dirtyRows, terminalGrid.rows(),
+              (unsigned long)(millis() - t0));
       if (ackClient != NO_WS_CLIENT) {
         sendAck(ackClient, ackSeq);
       }

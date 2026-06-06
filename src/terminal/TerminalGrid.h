@@ -22,6 +22,10 @@ class TerminalGrid {
   bool applyFullGrid(const uint8_t* cells, uint16_t byteLen);
   void renderAll(GfxRenderer& renderer);
   void renderDirtyRows(GfxRenderer& renderer);
+  // Number of rows pending repaint since the last render. Call BEFORE rendering
+  // (renderAll/renderDirtyRows clear the dirty flags) to decide full vs partial
+  // refresh — a large count means a scroll/output that must use a full refresh.
+  uint8_t dirtyRowCount() const;
 
  private:
   void clear();

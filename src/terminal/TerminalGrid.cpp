@@ -76,10 +76,14 @@ bool TerminalGrid::applyFullGrid(const uint8_t* cells, uint16_t byteLen) {
   const uint16_t count = static_cast<uint16_t>(cols_) * rows_;
   for (uint16_t i = 0; i < count; i++) {
     const uint8_t* src = cells + static_cast<size_t>(i) * CELL_BYTES;
-    cells_[i].cp = normaliseCp(rdU16(src));
-    cells_[i].attr = src[2];
+    Cell next;
+    next.cp = normaliseCp(rdU16(src));
+    next.attr = src[2];
+    if (cells_[i].cp != next.cp || cells_[i].attr != next.attr) {
+      cells_[i] = next;
+      dirtyRows_[i / cols_] = true;
+    }
   }
-  markAllDirty();
   return true;
 }
 
@@ -132,6 +136,14 @@ void TerminalGrid::clearDirty() {
   for (bool& dirty : dirtyRows_) {
     dirty = false;
   }
+}
+
+uint8_t TerminalGrid::dirtyRowCount() const {
+  uint8_t n = 0;
+  for (uint8_t row = 0; row < rows_; row++) {
+    if (dirtyRows_[row]) n++;
+  }
+  return n;
 }
 
 void TerminalGrid::renderRow(GfxRenderer& renderer, uint8_t row) const {
