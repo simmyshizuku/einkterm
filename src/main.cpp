@@ -120,6 +120,7 @@ RTC_NOINIT_ATTR uint32_t silentRebootTarget;
 constexpr uint32_t SILENT_REBOOT_MAGIC = 0xC1EAB007;
 constexpr uint32_t SILENT_REBOOT_TARGET_HOME = 0;
 constexpr uint32_t SILENT_REBOOT_TARGET_READER = 1;
+constexpr uint32_t SILENT_REBOOT_TARGET_TERMINAL = 2;
 
 // How the device is coming back to life, resolved once at boot. Both resume
 // flows suppress the splash and leave the panel holding its pre-boot frame; a
@@ -160,6 +161,18 @@ void silentRestartToReader() {
   GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
   delay(50);
   ESP.restart();
+}
+
+void silentRestartToTerminal() {
+#ifdef TERMINAL_DISPLAY_MODE
+  if (deepSleepInProgress) return;  // sleeping supersedes the heap-defrag reboot
+  silentRebootTarget = SILENT_REBOOT_TARGET_TERMINAL;
+  silentRebootMagic = SILENT_REBOOT_MAGIC;
+  LOG_DBG("MAIN", "Silent restart (target=terminal)");
+  GUI.drawPopup(renderer, tr(STR_LOADING_POPUP));
+  delay(50);
+  ESP.restart();
+#endif
 }
 
 // Verify power button press duration on wake-up from deep sleep
@@ -325,7 +338,7 @@ void setup() {
   // Bound the target range too — RTC_NOINIT memory is uninitialized on cold boot.
   const bool isSilentReboot = (silentRebootMagic == SILENT_REBOOT_MAGIC);
   const uint32_t snapshotTarget =
-      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_READER) ? silentRebootTarget : 0;
+      (isSilentReboot && silentRebootTarget <= SILENT_REBOOT_TARGET_TERMINAL) ? silentRebootTarget : 0;
   silentRebootMagic = 0;
   silentRebootTarget = 0;
 
@@ -412,8 +425,9 @@ void setup() {
   // DOWN side button is held at boot and we are NOT in recovery mode. A normal
   // boot falls through to full CrossPoint, so a USB-locked device stays
   // re-flashable (UP+POWER recovery, resolved above, always wins). Never returns.
-  if (!recoveryFirmwareMode && gpio.isPressed(HalGPIO::BTN_DOWN)) {
-    LOG_INF("MAIN", "Entering terminal display mode (DOWN held at boot)");
+  if (!recoveryFirmwareMode && ((resume == BootResume::Silent && snapshotTarget == SILENT_REBOOT_TARGET_TERMINAL) ||
+                                gpio.isPressed(HalGPIO::BTN_DOWN))) {
+    LOG_INF("MAIN", "Entering terminal display mode");
     terminalProtoRun(renderer, mappedInputManager);  // never returns
   }
 #endif
@@ -537,6 +551,13 @@ void loop() {
 
   static bool screenshotButtonsReleased = true;
   static bool screenshotComboActive = false;
+#ifdef TERMINAL_DISPLAY_MODE
+  if (gpio.isPressed(HalGPIO::BTN_POWER) && gpio.isPressed(HalGPIO::BTN_UP)) {
+    LOG_INF("MAIN", "Power+UP combo: rebooting into terminal mode");
+    silentRestartToTerminal();
+    return;
+  }
+#endif
   if (gpio.isPressed(HalGPIO::BTN_POWER) && gpio.isPressed(HalGPIO::BTN_DOWN)) {
     screenshotComboActive = true;
     if (screenshotButtonsReleased) {

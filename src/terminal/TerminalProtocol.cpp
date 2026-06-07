@@ -82,6 +82,11 @@ size_t buildNak(uint8_t* out, uint16_t seq, NakReason reason) {
   return finishFrame(out, FrameType::NAK, seq, 3);
 }
 
+size_t buildButtonEvent(uint8_t* out, uint16_t seq, ButtonEvent event) {
+  out[HEADER_LEN] = static_cast<uint8_t>(event);
+  return finishFrame(out, FrameType::BUTTON_EVENT, seq, 1);
+}
+
 }  // namespace term
 
 #endif  // TERMINAL_DISPLAY_MODE

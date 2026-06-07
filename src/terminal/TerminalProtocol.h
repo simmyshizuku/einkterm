@@ -21,6 +21,7 @@ enum class FrameType : uint8_t {
   CLEAR = 6,
   REFRESH_POLICY = 7,
   PING = 8,
+  BUTTON_EVENT = 9,
 };
 
 enum class NakReason : uint8_t {
@@ -41,6 +42,11 @@ constexpr uint8_t INVERSE = 2;
 constexpr uint8_t UNDERLINE = 4;
 constexpr uint8_t CURSOR = 8;
 }  // namespace attrbits
+
+enum class ButtonEvent : uint8_t {
+  SCROLL_UP = 1,
+  SCROLL_DOWN = 2,
+};
 
 struct ParsedFrame {
   bool valid = false;
@@ -68,5 +74,6 @@ ParsedFrame parseFrame(const uint8_t* buf, size_t len);
 // Caller provides at least 32 bytes.
 size_t buildAck(uint8_t* out, uint16_t seq, uint8_t devCols, uint8_t devRows);
 size_t buildNak(uint8_t* out, uint16_t seq, NakReason reason);
+size_t buildButtonEvent(uint8_t* out, uint16_t seq, ButtonEvent event);
 
 }  // namespace term

@@ -12,6 +12,7 @@
 #include "I18n.h"
 #include "Logging.h"
 #include "MappedInputManager.h"
+#include "SilentRestart.h"
 #include "TerminalGrid.h"
 #include "TerminalProtocol.h"
 #include "TerminalWifi.h"
@@ -23,6 +24,7 @@ namespace {
 constexpr uint16_t TERM_WS_PORT = 8765;
 constexpr int TERM_FONT_ID = 0x7E401002;  // size 8 @ 173dpi (+15%, Phase 0 winner)
 constexpr uint8_t NO_WS_CLIENT = 255;
+constexpr unsigned long ROTATE_HOLD_MS = 900;
 
 EpdFont termSmallFont(&term_mono_small);
 EpdFontFamily termSmallFamily(&termSmallFont, &termSmallFont, &termSmallFont, &termSmallFont);
@@ -35,6 +37,15 @@ uint8_t pendingAckClient = NO_WS_CLIENT;
 uint16_t pendingAckSeq = 0;
 bool hasRenderedGrid = false;
 uint8_t updatesSinceFullRefresh = 0;
+bool pendingStandbyScreen = false;
+uint16_t buttonSeq = 1;
+GfxRenderer::Orientation terminalOrientation = GfxRenderer::LandscapeCounterClockwise;
+char standbyUrl[64] = {};
+char standbyGridLine[32] = {};
+
+bool upPressActive = false;
+bool upHoldHandled = false;
+unsigned long upPressedAt = 0;
 
 void drawStatusScreen(GfxRenderer& renderer, const char* title, const char* line1, const char* line2 = nullptr,
                       const char* line3 = nullptr) {
@@ -70,6 +81,92 @@ void sendNak(uint8_t client, uint16_t seq, term::NakReason reason) {
   wsServer.sendBIN(client, frame, len);
 }
 
+void broadcastButtonEvent(term::ButtonEvent event) {
+  if (wsServer.connectedClients() <= 0) return;
+  uint8_t frame[32];
+  const size_t len = term::buildButtonEvent(frame, buttonSeq++, event);
+  if (buttonSeq == 0) buttonSeq = 1;
+  wsServer.broadcastBIN(frame, len);
+}
+
+GfxRenderer::Orientation nextTerminalOrientation(GfxRenderer::Orientation current) {
+  switch (current) {
+    case GfxRenderer::LandscapeCounterClockwise:
+      return GfxRenderer::Portrait;
+    case GfxRenderer::Portrait:
+      return GfxRenderer::LandscapeClockwise;
+    case GfxRenderer::LandscapeClockwise:
+      return GfxRenderer::PortraitInverted;
+    case GfxRenderer::PortraitInverted:
+    default:
+      return GfxRenderer::LandscapeCounterClockwise;
+  }
+}
+
+void updateStandbyGridLine() {
+  snprintf(standbyGridLine, sizeof(standbyGridLine), tr(STR_TERMINAL_GRID_FORMAT), terminalGrid.cols(),
+           terminalGrid.rows());
+}
+
+void showStandbyScreen(GfxRenderer& renderer) {
+  drawStatusScreen(renderer, tr(STR_TERMINAL_DISPLAY_TITLE), standbyUrl, tr(STR_TERMINAL_WAITING_CONNECTION),
+                   standbyGridLine);
+}
+
+void rotateTerminal(GfxRenderer& renderer) {
+  terminalOrientation = nextTerminalOrientation(terminalOrientation);
+  renderer.setOrientation(terminalOrientation);
+  terminalGrid.begin(renderer, TERM_FONT_ID);
+  updateStandbyGridLine();
+  hasRenderedGrid = false;
+  updatesSinceFullRefresh = 0;
+  pendingRender = false;
+  pendingAckClient = NO_WS_CLIENT;
+  LOG_INF("TERM", "rotated terminal orientation=%u grid=%ux%u", static_cast<unsigned>(terminalOrientation),
+          terminalGrid.cols(), terminalGrid.rows());
+  wsServer.disconnect();
+  showStandbyScreen(renderer);
+}
+
+void handleInput(GfxRenderer& renderer, MappedInputManager& input) {
+  input.update();
+
+  if (input.wasPressed(MappedInputManager::Button::Back)) {
+    LOG_INF("TERM", "Back pressed: leaving terminal mode");
+    silentRestartToReader();
+    return;
+  }
+
+  if (input.isPressed(MappedInputManager::Button::Power) && input.isPressed(MappedInputManager::Button::Down)) {
+    LOG_INF("TERM", "Power+Down pressed: leaving terminal mode");
+    silentRestartToReader();
+    return;
+  }
+
+  if (input.wasPressed(MappedInputManager::Button::Up)) {
+    upPressActive = true;
+    upHoldHandled = false;
+    upPressedAt = millis();
+  }
+
+  if (upPressActive && !upHoldHandled && input.isPressed(MappedInputManager::Button::Up) &&
+      millis() - upPressedAt >= ROTATE_HOLD_MS) {
+    upHoldHandled = true;
+    rotateTerminal(renderer);
+  }
+
+  if (input.wasReleased(MappedInputManager::Button::Up)) {
+    if (upPressActive && !upHoldHandled) {
+      broadcastButtonEvent(term::ButtonEvent::SCROLL_UP);
+    }
+    upPressActive = false;
+  }
+
+  if (input.wasReleased(MappedInputManager::Button::Down)) {
+    broadcastButtonEvent(term::ButtonEvent::SCROLL_DOWN);
+  }
+}
+
 void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t length) {
   switch (type) {
     case WStype_CONNECTED:
@@ -82,6 +179,9 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
         pendingRender = false;
         pendingAckClient = NO_WS_CLIENT;
       }
+      hasRenderedGrid = false;
+      updatesSinceFullRefresh = 0;
+      pendingStandbyScreen = true;
       break;
 
     case WStype_BIN: {
@@ -125,10 +225,9 @@ void onWebSocketEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t lengt
 }  // namespace
 
 void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
-  (void)input;
-
   renderer.insertFont(TERM_FONT_ID, termSmallFamily);
-  renderer.setOrientation(GfxRenderer::LandscapeCounterClockwise);
+  terminalOrientation = GfxRenderer::LandscapeCounterClockwise;
+  renderer.setOrientation(terminalOrientation);
   terminalGrid.begin(renderer, TERM_FONT_ID);
 
   LOG_INF("TERM", "Phase 1 WiFi WebSocket terminal receiver");
@@ -142,18 +241,21 @@ void terminalProtoRun(GfxRenderer& renderer, MappedInputManager& input) {
     }
   }
 
-  char url[64];
-  snprintf(url, sizeof(url), "ws://%s:%u", ip.toString().c_str(), TERM_WS_PORT);
-  char gridLine[32];
-  snprintf(gridLine, sizeof(gridLine), tr(STR_TERMINAL_GRID_FORMAT), terminalGrid.cols(), terminalGrid.rows());
-  drawStatusScreen(renderer, tr(STR_TERMINAL_DISPLAY_TITLE), url, tr(STR_TERMINAL_WAITING_CONNECTION), gridLine);
+  snprintf(standbyUrl, sizeof(standbyUrl), "ws://%s:%u", ip.toString().c_str(), TERM_WS_PORT);
+  updateStandbyGridLine();
+  showStandbyScreen(renderer);
 
   wsServer.begin();
   wsServer.onEvent(onWebSocketEvent);
-  LOG_INF("TERM", "WebSocket server listening at %s", url);
+  LOG_INF("TERM", "WebSocket server listening at %s", standbyUrl);
 
   for (;;) {
+    handleInput(renderer, input);
     wsServer.loop();
+    if (pendingStandbyScreen && wsServer.connectedClients() <= 0) {
+      pendingStandbyScreen = false;
+      showStandbyScreen(renderer);
+    }
     if (pendingRender) {
       const uint8_t ackClient = pendingAckClient;
       const uint16_t ackSeq = pendingAckSeq;
